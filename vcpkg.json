@@ -1,0 +1,15 @@
+{
+  "name": "umd-tdlib-build",
+  "version-string": "1.8.71",
+  "builtin-baseline": "8f363bdc11359ede4bc51e5eb32a2617538049c8",
+  "dependencies": [
+    { "name": "gperf", "host": true },
+    "openssl",
+    "zlib"
+  ],
+  "overrides": [
+    { "name": "gperf", "version": "3.3", "port-version": 1 },
+    { "name": "openssl", "version": "3.6.5", "port-version": 2 },
+    { "name": "zlib", "version": "1.4" }
+  ]
+}
