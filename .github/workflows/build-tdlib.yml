@@ -1,0 +1,232 @@
+name: Build TDLib Windows x64
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and attest
+    if: github.event.repository.private == false && github.event.repository.name == 'umd-tdlib-build' && github.ref == 'refs/heads/main'
+    runs-on: windows-2022
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      VCPKG_BINARY_SOURCES: clear
+    steps:
+      - name: Check out build recipe
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+
+      - name: Build the pinned source and dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version Latest
+
+          function Invoke-Checked([string] $Program, [string[]] $Arguments) {
+            & $Program @Arguments
+            if ($LASTEXITCODE -ne 0) { throw "$Program exited with code $LASTEXITCODE" }
+          }
+
+          function Get-Commit([string] $Directory) {
+            (Invoke-Checked 'git' @('-C', $Directory, 'rev-parse', 'HEAD')).Trim()
+          }
+
+          $recipe = $env:GITHUB_WORKSPACE
+          $pins = Get-Content -LiteralPath (Join-Path $recipe 'pins.json') -Raw | ConvertFrom-Json
+          $manifest = Get-Content -LiteralPath (Join-Path $recipe 'vcpkg.json') -Raw | ConvertFrom-Json
+          if ($manifest.'builtin-baseline' -ne $pins.vcpkg.commit) { throw 'vcpkg baseline differs from pins.json' }
+          $recipeCommit = Get-Commit $recipe
+          if ($recipeCommit -ne $env:GITHUB_SHA) { throw 'Unexpected build-recipe commit' }
+
+          $work = Join-Path $env:RUNNER_TEMP 'tdlib-build'
+          $source = Join-Path $work 'tdlib'
+          $vcpkg = Join-Path $work 'vcpkg'
+          $installed = Join-Path $work 'installed'
+          $build = Join-Path $work 'release'
+          $payload = Join-Path $work 'payload'
+          $licenses = Join-Path $payload 'licenses'
+          $out = Join-Path $env:RUNNER_TEMP 'tdlib-out'
+          New-Item -ItemType Directory -Path $work,$source,$payload,$licenses,$out | Out-Null
+
+          Invoke-Checked 'git' @('-C', $source, 'init')
+          Invoke-Checked 'git' @('-C', $source, 'fetch', '--depth=1', $pins.tdlib.repository, $pins.tdlib.commit)
+          Invoke-Checked 'git' @('-C', $source, 'checkout', '--detach', 'FETCH_HEAD')
+          if ((Get-Commit $source) -ne $pins.tdlib.commit) { throw 'Unexpected TDLib commit' }
+
+          Invoke-Checked 'git' @('clone', '--filter=blob:none', '--no-checkout', $pins.vcpkg.repository, $vcpkg)
+          Invoke-Checked 'git' @('-C', $vcpkg, 'checkout', '--detach', $pins.vcpkg.commit)
+          if ((Get-Commit $vcpkg) -ne $pins.vcpkg.commit) { throw 'Unexpected vcpkg commit' }
+          Invoke-Checked (Join-Path $vcpkg 'bootstrap-vcpkg.bat') @('-disableMetrics')
+
+          $triplet = $pins.vcpkg.triplet
+          $packageManager = Join-Path $vcpkg 'vcpkg.exe'
+          Invoke-Checked $packageManager @('install', "--triplet=$triplet", "--host-triplet=$triplet",
+            "--x-manifest-root=$recipe", "--x-install-root=$installed")
+
+          $ports = Get-Content -LiteralPath (Join-Path $installed 'vcpkg\status') -Raw
+          foreach ($item in $pins.vcpkg.ports.PSObject.Properties) {
+            $version, $revision = $item.Value.Split('#', 2)
+            $entry = @($ports -split '\r?\n\r?\n' | Where-Object {
+              $_ -match ('(?m)^Package: {0}\r?$' -f [regex]::Escape($item.Name)) -and
+              $_ -match ('(?m)^Architecture: {0}\r?$' -f [regex]::Escape($triplet)) -and
+              $_ -match '(?m)^Status: install ok installed\r?$'
+            })
+            if ($entry.Count -ne 1 -or $entry[0] -notmatch ('(?m)^Version: {0}\r?$' -f [regex]::Escape($version))) {
+              throw "Unexpected installed version of $($item.Name)"
+            }
+            $actualRevision = [regex]::Match($entry[0], '(?m)^Port-Version: (\d+)').Groups[1].Value
+            if ([int] $actualRevision -ne [int] $revision) { throw "Unexpected installed revision of $($item.Name)" }
+          }
+
+          $prefix = Join-Path $installed $triplet
+          $gperf = @(Get-ChildItem -LiteralPath (Join-Path $prefix 'tools\gperf') -Filter 'gperf.exe' -File -Recurse)
+          if ($gperf.Count -ne 1) { throw 'Expected one pinned gperf executable' }
+          $toolchain = Join-Path $vcpkg 'scripts\buildsystems\vcpkg.cmake'
+          Invoke-Checked 'cmake' @('-S', $source, '-B', $build, '-G', 'Visual Studio 17 2022', '-A', 'x64',
+            "-DCMAKE_TOOLCHAIN_FILE=$toolchain", "-DVCPKG_TARGET_TRIPLET=$triplet",
+            "-DVCPKG_MANIFEST_DIR=$recipe", "-DVCPKG_INSTALLED_DIR=$installed",
+            '-DVCPKG_MANIFEST_INSTALL=OFF', '-DTD_ENABLE_LTO=OFF',
+            "-DGPERF_EXECUTABLE:FILEPATH=$($gperf[0].FullName)")
+          Invoke-Checked 'cmake' @('--build', $build, '--target', 'tdjson', '--config', 'Release', '--parallel', '3')
+
+          $files = [ordered]@{
+            'tdjson.dll' = Join-Path $build 'Release\tdjson.dll'
+            'libcrypto-3-x64.dll' = Join-Path $prefix 'bin\libcrypto-3-x64.dll'
+            'libssl-3-x64.dll' = Join-Path $prefix 'bin\libssl-3-x64.dll'
+            'libz.dll' = Join-Path $prefix 'bin\libz.dll'
+          }
+          foreach ($name in $files.Keys) {
+            Copy-Item -LiteralPath $files[$name] -Destination (Join-Path $payload $name)
+          }
+          Copy-Item -LiteralPath (Join-Path $source 'LICENSE_1_0.txt') -Destination (Join-Path $licenses 'TDLib-BSL-1.0.txt')
+          Copy-Item -LiteralPath (Join-Path $prefix 'share\openssl\copyright') -Destination (Join-Path $licenses 'OpenSSL.txt')
+          Copy-Item -LiteralPath (Join-Path $prefix 'share\zlib\copyright') -Destination (Join-Path $licenses 'zlib.txt')
+          Copy-Item -LiteralPath (Join-Path $recipe 'pins.json'),(Join-Path $recipe 'vcpkg.json') -Destination $payload
+
+          $probe = @'
+          import ctypes
+          import json
+          import struct
+          import sys
+          from pathlib import Path
+
+          folder, version, commit = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+          for path in folder.glob("*.dll"):
+              data = path.read_bytes()
+              pe = struct.unpack_from("<I", data, 0x3C)[0]
+              if data[:2] != b"MZ" or data[pe:pe + 6] != b"PE\x00\x00\x64\x86":
+                  raise SystemExit(f"Not an AMD64 PE file: {path.name}")
+          dll = ctypes.CDLL(str(folder / "tdjson.dll"), winmode=0x100 | 0x800)
+          for entry in ("td_create_client_id", "td_send", "td_receive", "td_execute"):
+              getattr(dll, entry)
+          dll.td_execute.argtypes = [ctypes.c_char_p]
+          dll.td_execute.restype = ctypes.c_char_p
+          actual = {name: json.loads(dll.td_execute(json.dumps({"@type": "getOption", "name": name}).encode()))["value"]
+                    for name in ("version", "commit_hash")}
+          if actual != {"version": version, "commit_hash": commit}:
+              raise SystemExit("Native TDLib version or source commit differs from pins.json")
+          print(json.dumps(actual))
+          '@
+          $native = $probe | python - $payload $pins.tdlib.version $pins.tdlib.commit
+          if ($LASTEXITCODE -ne 0) { throw 'Native TDLib smoke test failed' }
+
+          $fileHashes = foreach ($name in $files.Keys) {
+            $sha = (Get-FileHash -LiteralPath (Join-Path $payload $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$sha  $name"
+          }
+          $fileHashes | Set-Content -LiteralPath (Join-Path $payload 'SHA256SUMS.txt') -Encoding utf8
+          $cmakeVersion = Invoke-Checked 'cmake' @('--version')
+          $cache = Join-Path $build 'CMakeCache.txt'
+          $toolset = Select-String -LiteralPath $cache -Pattern '^CMAKE_VS_PLATFORM_TOOLSET_VERSION:'
+          $buildRecord = @{
+            tdlib = $native | ConvertFrom-Json
+            recipe_commit = $recipeCommit
+            vcpkg_commit = Get-Commit $vcpkg
+            triplet = $triplet
+            pinned_ports = $pins.vcpkg.ports
+            installed_packages = $ports
+            configuration = 'Release'
+            cmake_version = $cmakeVersion[0]
+            msvc_platform_toolset = @($toolset | ForEach-Object { $_.Line }) -join ''
+            runner_image = $env:ImageOS
+            runner_image_version = $env:ImageVersion
+          }
+          $buildRecord | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $payload 'build-record.json') -Encoding utf8
+
+          $zip = Join-Path $out 'tdlib-1.8.71-windows-x64.zip'
+          Compress-Archive -Path (Join-Path $payload '*') -DestinationPath $zip -CompressionLevel Optimal
+          $zipSha = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "SHA-256 of TDLib ZIP: $zipSha"
+
+      - name: Attest the exact ZIP
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: ${{ runner.temp }}/tdlib-out/tdlib-1.8.71-windows-x64.zip
+
+      - name: Upload the attested ZIP
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tdlib-windows-x64
+          path: ${{ runner.temp }}/tdlib-out/tdlib-1.8.71-windows-x64.zip
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  verify:
+    name: Verify attestation
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      attestations: read
+      contents: read
+    steps:
+      - name: Retrieve ZIP from this run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: tdlib-windows-x64
+          path: incoming
+
+      - name: Verify archive origin and SHA-256
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = 'tdlib-1.8.71-windows-x64.zip'
+          $zip = Join-Path 'incoming' $name
+          $output = New-Item -ItemType Directory -Path 'verification'
+          $verifyArgs = @('attestation', 'verify', $zip, '--repo', $env:GITHUB_REPOSITORY,
+            '--signer-workflow', "$($env:GITHUB_REPOSITORY)/.github/workflows/build-tdlib.yml",
+            '--source-ref', 'refs/heads/main', '--source-digest', $env:GITHUB_SHA,
+            '--deny-self-hosted-runners', '--format', 'json')
+          $proof = & gh @verifyArgs
+          if ($LASTEXITCODE -ne 0) { throw 'GitHub artifact attestation verification failed' }
+          $proof | Set-Content -LiteralPath (Join-Path $output.FullName 'attestation.json') -Encoding utf8
+          $sha = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sha  $name" | Set-Content -LiteralPath (Join-Path $output.FullName 'SHA256SUMS.txt') -Encoding utf8
+          $env:GITHUB_SHA | Set-Content -LiteralPath (Join-Path $output.FullName 'recipe-commit.txt') -Encoding utf8
+          @(
+            '### Verified TDLib archive'
+            ''
+            ('Recipe commit `{0}`' -f $env:GITHUB_SHA)
+            ''
+            ('SHA-256 `{0}`' -f $sha)
+          ) | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
+
+      - name: Upload independent verification output
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tdlib-verification
+          path: verification/
+          if-no-files-found: error
+          retention-days: 7
